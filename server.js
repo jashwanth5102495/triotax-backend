@@ -1,7 +1,9 @@
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 
 const app = express();
+app.set('trust proxy', 1);
 const port = process.env.PORT || 3001;
 
 // Full CORS preflight support for cross-origin requests from Vercel
@@ -16,7 +18,8 @@ app.use((req, res, next) => {
 });
 
 app.use(cors());
-app.use(express.json());
+// Large limit so base64 images and PDFs can be sent to the media upload routes.
+app.use(express.json({ limit: '25mb' }));
 
 // ─────────────────────────────────────────────────────────────
 // DATABASE SETUP
@@ -89,6 +92,201 @@ let memMarketing = {
 };
 
 // ─────────────────────────────────────────────────────────────
+// MEDIA STORAGE (MinIO / S3-compatible bucket)
+// Uses the S3 HTTP API with AWS Signature V4, so no extra npm package is needed.
+// Env vars (set on the Railway triotax-backend service):
+//   MINIO_ENDPOINT   e.g. bucket.railway.internal  (or the public https domain)
+//   MINIO_PORT       e.g. 9000  (default 9000; 443 when MINIO_USE_SSL=true)
+//   MINIO_USE_SSL    true / false (default false)
+//   MINIO_ACCESS_KEY / MINIO_SECRET_KEY  (or MINIO_ROOT_USER / MINIO_ROOT_PASSWORD)
+//   MINIO_BUCKET     bucket name (default triotax-media, created automatically)
+//   MINIO_PUBLIC_URL optional public bucket base URL; when empty, files are served through /api/media/file/...
+// ─────────────────────────────────────────────────────────────
+const minioConfig = (() => {
+  let raw = String(process.env.MINIO_ENDPOINT || process.env.MINIO_HOST || process.env.MINIO_URL || '').trim();
+  if (!raw) return null;
+  let useSsl = /^(true|1|yes)$/i.test(String(process.env.MINIO_USE_SSL || process.env.MINIO_SSL || '').trim());
+  if (/^https?:\/\//i.test(raw)) {
+    useSsl = raw.toLowerCase().startsWith('https://');
+    raw = raw.replace(/^https?:\/\//i, '');
+  }
+  raw = raw.split('/')[0];
+  let host = raw;
+  let portFromEndpoint = '';
+  const colonIdx = raw.lastIndexOf(':');
+  if (colonIdx > 0 && raw.indexOf(':') === colonIdx) {
+    host = raw.slice(0, colonIdx);
+    portFromEndpoint = raw.slice(colonIdx + 1);
+  }
+  const port = String(process.env.MINIO_PORT || portFromEndpoint || (useSsl ? '443' : '9000')).trim();
+  const accessKey = String(process.env.MINIO_ACCESS_KEY || process.env.MINIO_ROOT_USER || process.env.MINIO_USERNAME || process.env.MINIO_USER || process.env.S3_ACCESS_KEY || '').trim();
+  const secretKey = String(process.env.MINIO_SECRET_KEY || process.env.MINIO_ROOT_PASSWORD || process.env.MINIO_PASSWORD || process.env.MINIO_SECRET || process.env.S3_SECRET_KEY || '').trim();
+  const bucket = String(process.env.MINIO_BUCKET || process.env.MINIO_BUCKET_NAME || process.env.MINIO_BUCKET_ID || 'triotax-media').trim();
+  const region = String(process.env.MINIO_REGION || 'us-east-1').trim();
+  const publicBase = String(process.env.MINIO_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (!host || !accessKey || !secretKey) {
+    console.warn('⚠️  MinIO env found but endpoint / access key / secret key is incomplete. Media upload is disabled.');
+    return null;
+  }
+  return { host, port, useSsl, accessKey, secretKey, bucket, region, publicBase };
+})();
+
+let minioBucketReady = false;
+const memMedia = [];
+
+if (db) {
+  db.query(`
+    CREATE TABLE IF NOT EXISTS media_files (
+      id SERIAL PRIMARY KEY,
+      username VARCHAR(100),
+      folder VARCHAR(60),
+      object_key TEXT UNIQUE NOT NULL,
+      url TEXT,
+      original_name VARCHAR(255),
+      mime_type VARCHAR(100),
+      size_bytes INTEGER,
+      created_at TIMESTAMP DEFAULT NOW()
+    )
+  `).then(() => {
+    console.log('✅ Media files table initialized in PostgreSQL');
+  }).catch(err => {
+    console.error('❌ Media table creation error:', err.message);
+  });
+}
+
+const sha256Hex = (data) => crypto.createHash('sha256').update(data).digest('hex');
+const hmacSha256 = (key, data) => crypto.createHmac('sha256', key).update(data).digest();
+const uriEncode = (str) => encodeURIComponent(str).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+
+async function minioRequest(method, objectKey, body, contentType) {
+  const { host, port, useSsl, region, bucket, accessKey, secretKey } = minioConfig;
+  const defaultPort = useSsl ? '443' : '80';
+  const hostHeader = port && port !== defaultPort ? `${host}:${port}` : host;
+  const path = '/' + uriEncode(bucket) + (objectKey ? '/' + objectKey.split('/').map(uriEncode).join('/') : '');
+  const payload = body === undefined || body === null ? Buffer.alloc(0) : (Buffer.isBuffer(body) ? body : Buffer.from(body));
+  const payloadHash = sha256Hex(payload);
+  const amzDate = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  const dateStamp = amzDate.slice(0, 8);
+  const signedHeaderMap = { host: hostHeader, 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate };
+  const signedHeaderKeys = Object.keys(signedHeaderMap).sort();
+  const canonicalHeaders = signedHeaderKeys.map(k => `${k}:${signedHeaderMap[k]}\n`).join('');
+  const signedHeaders = signedHeaderKeys.join(';');
+  const canonicalRequest = [method, path, '', canonicalHeaders, signedHeaders, payloadHash].join('\n');
+  const scope = `${dateStamp}/${region}/s3/aws4_request`;
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join('\n');
+  const signingKey = hmacSha256(hmacSha256(hmacSha256(hmacSha256(Buffer.from('AWS4' + secretKey), dateStamp), region), 's3'), 'aws4_request');
+  const signature = crypto.createHmac('sha256', signingKey).update(stringToSign).digest('hex');
+  const authorization = `AWS4-HMAC-SHA256 Credential=${accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+  const headers = { ...signedHeaderMap, Authorization: authorization };
+  delete headers.host; // fetch fills the Host header itself
+  if (contentType) headers['Content-Type'] = contentType;
+  const url = `${useSsl ? 'https' : 'http'}://${hostHeader}${path}`;
+  const options = { method, headers };
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'DELETE') options.body = payload;
+  return fetch(url, options);
+}
+
+async function ensureMinioBucket() {
+  if (!minioConfig) return false;
+  if (minioBucketReady) return true;
+  const res = await minioRequest('PUT', '');
+  if (res.ok || res.status === 409) {
+    minioBucketReady = true;
+    return true;
+  }
+  const text = await res.text().catch(() => '');
+  throw new Error(`Could not create or reach bucket "${minioConfig.bucket}" (${res.status}): ${text.slice(0, 200)}`);
+}
+
+async function putMinioObject(key, buffer, contentType) {
+  let res = await minioRequest('PUT', key, buffer, contentType);
+  if (res.status === 404) {
+    minioBucketReady = false;
+    await ensureMinioBucket();
+    res = await minioRequest('PUT', key, buffer, contentType);
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`MinIO upload failed (${res.status}): ${text.slice(0, 200)}`);
+  }
+}
+
+async function getMinioObject(key) {
+  const res = await minioRequest('GET', key);
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`MinIO download failed (${res.status}): ${text.slice(0, 200)}`);
+  }
+  const body = Buffer.from(await res.arrayBuffer());
+  return { body, contentType: res.headers.get('content-type') || '' };
+}
+
+async function deleteMinioObject(key) {
+  const res = await minioRequest('DELETE', key);
+  return res.ok || res.status === 404;
+}
+
+const MEDIA_TYPES = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/svg+xml': 'svg',
+  'application/pdf': 'pdf'
+};
+const MEDIA_EXT_TO_TYPE = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml', pdf: 'application/pdf' };
+const MEDIA_MAX_BYTES = 15 * 1024 * 1024;
+
+async function saveMediaRecord(record) {
+  memMedia.push(record);
+  if (db) {
+    try {
+      await db.query(
+        'INSERT INTO media_files (username, folder, object_key, url, original_name, mime_type, size_bytes) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+        [record.username, record.folder, record.key, record.url, record.originalName, record.mimeType, record.size]
+      );
+    } catch (e) {
+      console.warn('Media metadata save warning:', e.message);
+    }
+  }
+}
+
+async function listMediaRecords(username) {
+  if (db) {
+    try {
+      const result = username
+        ? await db.query('SELECT username, folder, object_key, url, original_name, mime_type, size_bytes, created_at FROM media_files WHERE username=$1 ORDER BY created_at DESC LIMIT 200', [username])
+        : await db.query('SELECT username, folder, object_key, url, original_name, mime_type, size_bytes, created_at FROM media_files ORDER BY created_at DESC LIMIT 200');
+      return result.rows.map(r => ({ username: r.username, folder: r.folder, key: r.object_key, url: r.url, originalName: r.original_name, mimeType: r.mime_type, size: r.size_bytes, createdAt: r.created_at }));
+    } catch (e) {
+      console.warn('Media list warning:', e.message);
+    }
+  }
+  return memMedia.filter(m => !username || m.username === username).slice(-200).reverse();
+}
+
+async function removeMediaRecord(key) {
+  const idx = memMedia.findIndex(m => m.key === key);
+  if (idx !== -1) memMedia.splice(idx, 1);
+  if (db) {
+    try {
+      await db.query('DELETE FROM media_files WHERE object_key=$1', [key]);
+    } catch (e) {
+      console.warn('Media metadata delete warning:', e.message);
+    }
+  }
+}
+
+if (minioConfig) {
+  ensureMinioBucket()
+    .then(() => console.log(`✅ MinIO storage ready (bucket: ${minioConfig.bucket}, endpoint: ${minioConfig.host}:${minioConfig.port})`))
+    .catch(err => console.error('❌ MinIO bucket check failed:', err.message));
+} else {
+  console.log('ℹ️  MinIO storage not configured (set MINIO_ENDPOINT, MINIO_ACCESS_KEY, MINIO_SECRET_KEY, MINIO_BUCKET)');
+}
+
+// ─────────────────────────────────────────────────────────────
 // ROUTES (Supporting route aliases to handle /api/users, /users, /api/api/users)
 // ─────────────────────────────────────────────────────────────
 
@@ -102,7 +300,7 @@ app.get(['/api/health', '/health', '/api/api/health'], async (req, res) => {
       return res.json({ status: 'ok', mode: 'postgresql-error', error: e.message, timestamp: new Date().toISOString() });
     }
   }
-  res.json({ status: 'ok', mode: db ? 'postgresql' : 'in-memory', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', mode: db ? 'postgresql' : 'in-memory', storage: minioConfig ? 'minio' : 'not-configured', timestamp: new Date().toISOString() });
 });
 
 // POST /api/login
@@ -456,8 +654,129 @@ app.post(['/api/marketing/data', '/marketing/data', '/api/api/marketing/data'], 
 });
 
 // ─────────────────────────────────────────────────────────────
+// MEDIA / FILE STORAGE ENDPOINTS (MinIO)
+// ─────────────────────────────────────────────────────────────
+
+// GET /api/media/health — check the MinIO bucket connection
+app.get(['/api/media/health', '/media/health', '/api/api/media/health'], async (req, res) => {
+  if (!minioConfig) {
+    return res.status(503).json({ success: false, configured: false, connected: false, message: 'MinIO is not configured on this server' });
+  }
+  try {
+    await ensureMinioBucket();
+    return res.json({ success: true, configured: true, connected: true, bucket: minioConfig.bucket, endpoint: `${minioConfig.host}:${minioConfig.port}`, region: minioConfig.region });
+  } catch (e) {
+    return res.status(502).json({ success: false, configured: true, connected: false, bucket: minioConfig.bucket, endpoint: `${minioConfig.host}:${minioConfig.port}`, message: e.message });
+  }
+});
+
+// POST /api/media/upload — upload an image or PDF as a base64 data URL to MinIO
+// Body: { username, folder, filename, dataUrl }
+app.post(['/api/media/upload', '/api/media', '/media/upload', '/api/api/media/upload'], async (req, res) => {
+  if (!minioConfig) {
+    return res.status(503).json({ success: false, message: 'File storage (MinIO) is not configured on the server. Set MINIO_ENDPOINT, MINIO_ACCESS_KEY, MINIO_SECRET_KEY and MINIO_BUCKET on the backend.' });
+  }
+  const { username, folder, filename, dataUrl } = req.body || {};
+  const match = /^data:([a-z0-9.+/-]+);base64,([\s\S]+)$/i.exec(String(dataUrl || '').trim());
+  if (!match) return res.status(400).json({ success: false, message: 'dataUrl must be a base64 data URL' });
+  let mimeType = match[1].toLowerCase();
+  if (mimeType === 'image/jpg' || mimeType === 'image/pjpeg') mimeType = 'image/jpeg';
+  const ext = MEDIA_TYPES[mimeType];
+  if (!ext) return res.status(400).json({ success: false, message: `Unsupported file type "${mimeType}". Allowed: PNG, JPG, WEBP, GIF, SVG, PDF` });
+  let buffer;
+  try {
+    buffer = Buffer.from(match[2].replace(/\s/g, ''), 'base64');
+  } catch (e) {
+    return res.status(400).json({ success: false, message: 'Invalid base64 file data' });
+  }
+  if (!buffer.length) return res.status(400).json({ success: false, message: 'File is empty' });
+  if (buffer.length > MEDIA_MAX_BYTES) return res.status(413).json({ success: false, message: 'File is too large (max 15 MB)' });
+
+  const safeUser = String(username || 'common').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 60) || 'common';
+  const safeFolder = String(folder || 'misc').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || 'misc';
+  const baseName = String(filename || 'file').replace(/\.[^.]+$/, '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'file';
+  const key = `${safeFolder}/${safeUser}/${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${baseName}.${ext}`;
+
+  try {
+    await putMinioObject(key, buffer, mimeType);
+  } catch (e) {
+    console.error('❌ Media upload failed:', e.message);
+    return res.status(502).json({ success: false, message: 'Storage error: ' + e.message });
+  }
+
+  const proto = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  const host = req.get('x-forwarded-host') || req.get('host');
+  const url = minioConfig.publicBase
+    ? `${minioConfig.publicBase}/${minioConfig.bucket}/${key}`
+    : `${proto}://${host}/api/media/file/${key}`;
+  const record = {
+    username: safeUser,
+    folder: safeFolder,
+    key,
+    url,
+    originalName: String(filename || `${baseName}.${ext}`).slice(0, 255),
+    mimeType,
+    size: buffer.length,
+    createdAt: new Date().toISOString()
+  };
+  await saveMediaRecord(record);
+  console.log(`📤 Media saved to MinIO: ${key} (${mimeType}, ${buffer.length} bytes)`);
+  return res.status(201).json({ success: true, ...record, bucket: minioConfig.bucket });
+});
+
+// GET /api/media/file/:folder/:user/:name — stream a stored file back from MinIO
+app.get(['/api/media/file/:folder/:user/:name', '/media/file/:folder/:user/:name', '/api/api/media/file/:folder/:user/:name'], async (req, res) => {
+  if (!minioConfig) {
+    return res.status(503).json({ success: false, message: 'File storage (MinIO) is not configured on the server' });
+  }
+  const { folder, user, name } = req.params;
+  const key = `${folder}/${user}/${name}`;
+  try {
+    const obj = await getMinioObject(key);
+    if (!obj) return res.status(404).json({ success: false, message: 'File not found' });
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    const contentType = obj.contentType && obj.contentType !== 'application/octet-stream'
+      ? obj.contentType
+      : (MEDIA_EXT_TO_TYPE[ext] || 'application/octet-stream');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', obj.body.length);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    if (req.query.download) res.setHeader('Content-Disposition', `attachment; filename="${name.replace(/["\\]/g, '')}"`);
+    return res.send(obj.body);
+  } catch (e) {
+    console.error('❌ Media download failed:', e.message);
+    return res.status(502).json({ success: false, message: 'Storage error: ' + e.message });
+  }
+});
+
+// DELETE /api/media/file/:folder/:user/:name — remove a stored file
+app.delete(['/api/media/file/:folder/:user/:name', '/media/file/:folder/:user/:name', '/api/api/media/file/:folder/:user/:name'], async (req, res) => {
+  if (!minioConfig) {
+    return res.status(503).json({ success: false, message: 'File storage (MinIO) is not configured on the server' });
+  }
+  const { folder, user, name } = req.params;
+  const key = `${folder}/${user}/${name}`;
+  try {
+    const ok = await deleteMinioObject(key);
+    await removeMediaRecord(key);
+    if (!ok) return res.status(502).json({ success: false, message: 'Could not delete the file from storage' });
+    return res.json({ success: true, message: 'File deleted' });
+  } catch (e) {
+    return res.status(502).json({ success: false, message: 'Storage error: ' + e.message });
+  }
+});
+
+// GET /api/media/list?username=... — list stored media records
+app.get(['/api/media/list', '/media/list', '/api/api/media/list'], async (req, res) => {
+  const username = String(req.query.username || '').toLowerCase().replace(/[^a-z0-9_-]/g, '') || undefined;
+  const files = await listMediaRecords(username);
+  return res.json({ success: true, configured: !!minioConfig, bucket: minioConfig ? minioConfig.bucket : null, files });
+});
+
+// ─────────────────────────────────────────────────────────────
 app.listen(port, () => {
   console.log(`\n🚀 TrioTax Backend running on port ${port}`);
   console.log(`   Mode: ${process.env.DATABASE_URL ? 'PostgreSQL' : 'In-Memory'}`);
+  console.log(`   Storage: ${minioConfig ? 'MinIO (' + minioConfig.bucket + ')' : 'Not configured'}`);
   console.log(`   Health: http://localhost:${port}/api/health\n`);
 });
