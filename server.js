@@ -1,6 +1,8 @@
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -82,7 +84,34 @@ if (process.env.DATABASE_URL) {
 // In-Memory fallback store
 // ─────────────────────────────────────────────────────────────
 let memUsers = [];
+let memStaff = [];
 let nextId = 1;
+
+// Staff accounts created by the business owner in the mobile app.
+// Only staff with status = 'approved' can log in to the web platform.
+if (db) {
+  db.query(`
+    CREATE TABLE IF NOT EXISTS staff_accounts (
+      id SERIAL PRIMARY KEY,
+      owner_username VARCHAR(100) NOT NULL,
+      full_name VARCHAR(255),
+      employee_id VARCHAR(100),
+      username VARCHAR(100) UNIQUE NOT NULL,
+      password VARCHAR(255) NOT NULL,
+      role VARCHAR(40) NOT NULL DEFAULT 'Accounting',
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',
+      permissions TEXT,
+      created_at TIMESTAMP DEFAULT NOW(),
+      approved_at TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `).then(() => {
+    console.log('✅ Staff accounts table initialized in PostgreSQL');
+    db.query('ALTER TABLE staff_accounts ADD COLUMN IF NOT EXISTS permissions TEXT;').catch(() => {});
+  }).catch(err => {
+    console.error('❌ Staff table creation error:', err.message);
+  });
+}
 let memMarketing = {
   campaigns: [],
   leads: [],
@@ -303,26 +332,96 @@ app.get(['/api/health', '/health', '/api/api/health'], async (req, res) => {
   res.json({ status: 'ok', mode: db ? 'postgresql' : 'in-memory', storage: minioConfig ? 'minio' : 'not-configured', timestamp: new Date().toISOString() });
 });
 
+async function findStaffForLogin(identifier, password) {
+  const clean = String(identifier || '').trim().toLowerCase();
+  if (db) {
+    try {
+      const result = await db.query(
+        "SELECT * FROM staff_accounts WHERE (LOWER(username)=LOWER($1) OR LOWER(COALESCE(employee_id,''))=LOWER($1) OR LOWER(COALESCE(full_name,''))=LOWER($1)) AND password=$2 LIMIT 1",
+        [clean, password]
+      );
+      if (result.rows.length > 0) {
+        const s = result.rows[0];
+        return {
+          id: s.id,
+          ownerUsername: s.owner_username,
+          fullName: s.full_name,
+          employeeId: s.employee_id,
+          username: s.username,
+          role: s.role,
+          status: s.status,
+          permissions: normalizePermissions(s.permissions, s.role)
+        };
+      }
+    } catch (e) {
+      if (!/does not exist/i.test(e.message || '')) throw e;
+    }
+  }
+  const mem = memStaff.find(s => (s.username === clean || (s.employeeId || '').toLowerCase() === clean || (s.fullName || '').toLowerCase() === clean) && s.password === password);
+  return mem ? { ...mem, ownerUsername: mem.ownerUsername, permissions: normalizePermissions(mem.permissions, mem.role) } : null;
+}
+
 // POST /api/login
 app.post(['/api/login', '/login', '/api/api/login'], async (req, res) => {
   const { username, password } = req.body;
   if (!username || !password) return res.status(400).json({ success: false, message: 'Username and password required' });
+  const cleanId = String(username).trim().toLowerCase().replace(/\s+/g, '');
 
   if (db) {
     try {
-      const result = await db.query('SELECT * FROM users WHERE username=$1 AND password=$2', [username, password]);
-      if (result.rows.length === 0) return res.status(401).json({ success: false, message: 'Invalid username or password' });
-      const user = result.rows[0];
-      return res.json({ success: true, username: user.username, role: user.role });
+      const result = await db.query('SELECT * FROM users WHERE LOWER(username)=LOWER($1) AND password=$2', [cleanId, password]);
+      if (result.rows.length > 0) {
+        const user = result.rows[0];
+        return res.json({ success: true, username: user.username, role: user.role || 'USER', accountType: 'owner' });
+      }
+      const staff = await findStaffForLogin(cleanId, password);
+      if (staff) {
+        if (staff.status !== 'approved') {
+          const msg = staff.status === 'pending'
+            ? 'Access is pending. Ask the business owner to approve you in the TrioTax mobile app.'
+            : 'Access to the web platform was not granted by the business owner.';
+          return res.status(403).json({ success: false, code: 'STAFF_NOT_APPROVED', status: staff.status, message: msg });
+        }
+        return res.json({
+          success: true,
+          username: staff.username,
+          role: staff.role,
+          accountType: 'staff',
+          ownerUsername: staff.ownerUsername,
+          fullName: staff.fullName,
+          employeeId: staff.employeeId,
+          permissions: normalizePermissions(staff.permissions, staff.role)
+        });
+      }
+      return res.status(401).json({ success: false, message: 'Invalid username or password' });
     } catch (e) {
       return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
     }
   }
 
   // In-memory fallback
-  const user = memUsers.find(u => u.username === username && u.password === password);
-  if (!user) return res.status(401).json({ success: false, message: 'Invalid username or password' });
-  return res.json({ success: true, username: user.username, role: user.role });
+  const user = memUsers.find(u => u.username === cleanId && u.password === password);
+  if (user) return res.json({ success: true, username: user.username, role: user.role, accountType: 'owner' });
+  const staff = memStaff.find(s => (s.username === cleanId || (s.employeeId || '').toLowerCase() === cleanId || (s.fullName || '').toLowerCase() === cleanId) && s.password === password);
+  if (staff) {
+    if (staff.status !== 'approved') {
+      const msg = staff.status === 'pending'
+        ? 'Access is pending. Ask the business owner to approve you in the TrioTax mobile app.'
+        : 'Access to the web platform was not granted by the business owner.';
+      return res.status(403).json({ success: false, code: 'STAFF_NOT_APPROVED', status: staff.status, message: msg });
+    }
+    return res.json({
+      success: true,
+      username: staff.username,
+      role: staff.role,
+      accountType: 'staff',
+      ownerUsername: staff.ownerUsername,
+      fullName: staff.fullName,
+      employeeId: staff.employeeId,
+      permissions: normalizePermissions(staff.permissions, staff.role)
+    });
+  }
+  return res.status(401).json({ success: false, message: 'Invalid username or password' });
 });
 
 // POST /api/users — Admin creates a user
@@ -397,6 +496,13 @@ app.get(['/api/users/:username/data', '/users/:username/data', '/api/api/users/:
       if (result.rows.length === 0) return res.status(404).json({ success: false, message: 'User not found' });
       const user = result.rows[0];
       const parsedData = user.data ? (typeof user.data === 'string' ? JSON.parse(user.data) : user.data) : {};
+      try {
+        const synced = await reconcileEmployeesAndStaff(username, Array.isArray(parsedData.employees) ? parsedData.employees : [], null);
+        if (synced.employeesChanged) {
+          parsedData.employees = synced.employees;
+          await saveOwnerParsedData(username, parsedData).catch(() => {});
+        }
+      } catch {}
       return res.json({
         success: true,
         companyProfile: {
@@ -434,6 +540,13 @@ app.get(['/api/users/:username/data', '/users/:username/data', '/api/api/users/:
   const u = memUsers.find(x => x.username === username);
   if (!u) return res.status(404).json({ success: false, message: 'User not found' });
   const parsedData = u.data ? (typeof u.data === 'string' ? JSON.parse(u.data) : u.data) : {};
+  try {
+    const synced = await reconcileEmployeesAndStaff(username, Array.isArray(parsedData.employees) ? parsedData.employees : [], null);
+    if (synced.employeesChanged) {
+      parsedData.employees = synced.employees;
+      await saveOwnerParsedData(username, parsedData).catch(() => {});
+    }
+  } catch {}
   return res.json({
     success: true,
     companyProfile: {
@@ -465,27 +578,36 @@ app.get(['/api/users/:username/data', '/users/:username/data', '/api/api/users/:
   });
 });
 
-// POST /api/users/:username/data (Save full live user data)
+// POST /api/users/:username/data (Save full live user data + sync payroll employees with staff accounts)
 app.post(['/api/users/:username/data', '/users/:username/data', '/api/api/users/:username/data'], async (req, res) => {
   const { username } = req.params;
   const payload = req.body.data || req.body;
-  const dataToSave = JSON.stringify(payload);
 
-  if (db) {
-    try {
-      await db.query('UPDATE users SET data=$1 WHERE username=$2', [dataToSave, username]);
-      return res.json({ success: true, message: 'User data saved to PostgreSQL' });
-    } catch (e) {
-      return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
+  try {
+    let previousEmployees = null;
+    if (Array.isArray(payload.employees)) {
+      const existingData = await getOwnerParsedData(username);
+      if (existingData === null) return res.status(404).json({ success: false, message: 'User not found' });
+      previousEmployees = Array.isArray(existingData.employees) ? existingData.employees : [];
+      const synced = await reconcileEmployeesAndStaff(username, payload.employees, previousEmployees);
+      payload.employees = synced.employees;
     }
-  }
 
-  const u = memUsers.find(x => x.username === username);
-  if (u) {
-    u.data = dataToSave;
-    return res.json({ success: true, message: 'User data saved in memory' });
+    const dataToSave = JSON.stringify(payload);
+    if (db) {
+      await db.query('UPDATE users SET data=$1 WHERE username=$2', [dataToSave, username]);
+      return res.json({ success: true, message: 'User data saved to PostgreSQL', employees: payload.employees });
+    }
+
+    const u = memUsers.find(x => x.username === username);
+    if (u) {
+      u.data = dataToSave;
+      return res.json({ success: true, message: 'User data saved in memory', employees: payload.employees });
+    }
+    return res.status(404).json({ success: false, message: 'User not found' });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
   }
-  return res.status(404).json({ success: false, message: 'User not found' });
 });
 
 // POST /api/users/:username/restore (Append restored JSON data without overriding)
@@ -655,6 +777,562 @@ app.post(['/api/marketing/data', '/marketing/data', '/api/api/marketing/data'], 
 
   memMarketing = payload;
   return res.json({ success: true, message: 'Marketing data saved in-memory', mode: 'in-memory' });
+});
+
+// ─────────────────────────────────────────────────────────────
+// STAFF ACCESS ACCOUNTS (OWNER CREATES AND APPROVES FROM THE MOBILE APP)
+// ─────────────────────────────────────────────────────────────
+const DASHBOARD_TABS = [
+  'home',
+  'customers',
+  'sales',
+  'purchases',
+  'payments-tracker',
+  'credit-ledger',
+  'compliance-tracker',
+  'payroll',
+  'documents',
+  'reports',
+  'company-profile',
+  'settings'
+];
+const STAFF_ROLES = ['Administrator', 'Accounting', 'Sales', 'Financial'];
+const STAFF_STATUSES = ['pending', 'approved', 'denied', 'revoked'];
+const DEFAULT_ROLE_PERMISSIONS = {
+  Administrator: ['payroll', 'customers'],
+  Accounting: DASHBOARD_TABS.filter(t => t !== 'company-profile' && t !== 'settings'),
+  Sales: ['sales', 'credit-ledger', 'documents', 'customers', 'purchases'],
+  Financial: ['home', 'sales', 'purchases', 'payments-tracker', 'credit-ledger', 'compliance-tracker', 'reports', 'documents']
+};
+
+function defaultPermissionsForRole(role) {
+  const match = STAFF_ROLES.find(r => r.toLowerCase() === String(role || '').toLowerCase());
+  return [...(DEFAULT_ROLE_PERMISSIONS[match || 'Accounting'] || DEFAULT_ROLE_PERMISSIONS.Accounting)];
+}
+
+function normalizePermissions(raw, role) {
+  if (raw === null || raw === undefined || raw === '') return defaultPermissionsForRole(role);
+  let list = raw;
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return defaultPermissionsForRole(role);
+    }
+  }
+  if (!Array.isArray(list)) return defaultPermissionsForRole(role);
+  const valid = new Set(DASHBOARD_TABS);
+  return Array.from(new Set(list.map(t => String(t).trim()).filter(t => valid.has(t))));
+}
+
+function normalizeStaffRow(row) {
+  const role = row.role;
+  return {
+    id: row.id,
+    ownerUsername: row.owner_username !== undefined ? row.owner_username : row.ownerUsername,
+    fullName: row.full_name !== undefined ? row.full_name : row.fullName,
+    employeeId: row.employee_id !== undefined ? row.employee_id : row.employeeId,
+    username: row.username,
+    password: row.password,
+    role,
+    status: row.status,
+    permissions: normalizePermissions(row.permissions, role),
+    createdAt: row.created_at !== undefined ? row.created_at : row.createdAt,
+    approvedAt: row.approved_at !== undefined ? row.approved_at : row.approvedAt
+  };
+}
+
+// GET /api/staff/roles — roles, tab keys, and default tab access
+app.get(['/api/staff/roles', '/api/api/staff/roles'], (_req, res) => {
+  return res.json({
+    success: true,
+    roles: STAFF_ROLES,
+    tabs: DASHBOARD_TABS,
+    defaults: DEFAULT_ROLE_PERMISSIONS
+  });
+});
+
+async function getOwnerParsedData(ownerUsername) {
+  const cleanOwner = String(ownerUsername || '').trim().toLowerCase();
+  if (db) {
+    const r = await db.query('SELECT data FROM users WHERE LOWER(username)=LOWER($1) LIMIT 1', [cleanOwner]);
+    if (r.rows.length === 0) return null;
+    try {
+      return r.rows[0].data ? (typeof r.rows[0].data === 'string' ? JSON.parse(r.rows[0].data) : r.rows[0].data) : {};
+    } catch {
+      return {};
+    }
+  }
+  const u = memUsers.find(x => x.username.toLowerCase() === cleanOwner);
+  if (!u) return null;
+  try {
+    return u.data ? (typeof u.data === 'string' ? JSON.parse(u.data) : u.data) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveOwnerParsedData(ownerUsername, parsedData) {
+  const cleanOwner = String(ownerUsername || '').trim().toLowerCase();
+  const str = JSON.stringify(parsedData || {});
+  if (db) {
+    await db.query('UPDATE users SET data=$1 WHERE LOWER(username)=LOWER($2)', [str, cleanOwner]);
+    return;
+  }
+  const u = memUsers.find(x => x.username.toLowerCase() === cleanOwner);
+  if (u) u.data = str;
+}
+
+function mapToStaffRole(rawRole) {
+  const r = String(rawRole || '').trim().toLowerCase();
+  if (!r) return 'Accounting';
+  if (r.includes('admin') || r.includes('director') || r.includes('hr') || r.includes('manager')) return 'Administrator';
+  if (r.includes('sale') || r.includes('marketing') || r.includes('bd')) return 'Sales';
+  if (r.includes('finan') || r.includes('cfo') || r.includes('treas')) return 'Financial';
+  if (r.includes('account') || r.includes('audit') || r.includes('tax') || r.includes('book')) return 'Accounting';
+  const exact = STAFF_ROLES.find(s => s.toLowerCase() === r);
+  return exact || 'Accounting';
+}
+
+function generateTempStaffPassword(len = 8) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  let out = '';
+  for (let i = 0; i < len; i++) out += chars[crypto.randomInt(0, chars.length)];
+  return out;
+}
+
+function matchesStaffAndEmployee(staff, emp) {
+  if (!staff || !emp) return false;
+  if (emp.staffId && String(emp.staffId) === String(staff.id)) return true;
+  const sEmpId = String(staff.employeeId || '').trim().toLowerCase();
+  const eEmpId = String(emp.employeeId || '').trim().toLowerCase();
+  if (sEmpId && eEmpId && sEmpId === eEmpId) return true;
+  const sName = String(staff.fullName || '').trim().toLowerCase();
+  const eName = String(emp.name || '').trim().toLowerCase();
+  if (sName && eName && sName === eName) return true;
+  return false;
+}
+
+async function listOwnerStaffRaw(ownerUsername) {
+  const cleanOwner = String(ownerUsername || '').trim().toLowerCase();
+  if (db) {
+    const result = await db.query(
+      'SELECT * FROM staff_accounts WHERE LOWER(owner_username)=LOWER($1) ORDER BY created_at DESC',
+      [cleanOwner]
+    );
+    return result.rows.map(normalizeStaffRow);
+  }
+  return memStaff.filter(s => String(s.ownerUsername || '').toLowerCase() === cleanOwner).slice().reverse().map(normalizeStaffRow);
+}
+
+async function uniqueStaffUsername(fullName, employeeId) {
+  const base = (String(fullName || employeeId || 'staff').toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '').slice(0, 32)) || 'staff';
+  let candidate = base;
+  let suffix = 1;
+  while (await staffCredentialsExist(candidate)) {
+    suffix += 1;
+    candidate = `${base}${suffix}`;
+  }
+  return candidate;
+}
+
+async function upsertEmployeeInOwnerData(ownerUsername, staffRecord) {
+  const data = await getOwnerParsedData(ownerUsername);
+  if (!data) return;
+  const employees = Array.isArray(data.employees) ? [...data.employees] : [];
+  const idx = employees.findIndex(e => matchesStaffAndEmployee(staffRecord, e));
+  const today = new Date().toISOString().split('T')[0];
+  if (idx >= 0) {
+    employees[idx] = {
+      ...employees[idx],
+      staffId: String(staffRecord.id),
+      employeeId: employees[idx].employeeId || staffRecord.employeeId || '',
+      name: employees[idx].name || staffRecord.fullName || staffRecord.username,
+      role: employees[idx].role || staffRecord.role || 'Staff',
+      staffStatus: staffRecord.status,
+      staffUsername: staffRecord.username
+    };
+  } else {
+    employees.unshift({
+      id: Date.now() + crypto.randomInt(0, 999),
+      staffId: String(staffRecord.id),
+      employeeId: staffRecord.employeeId || '',
+      name: staffRecord.fullName || staffRecord.username,
+      role: staffRecord.role || 'Staff',
+      department: '',
+      joiningDate: today,
+      basic: 0,
+      hra: 0,
+      deductions: 0,
+      netSalary: 0,
+      pfEsi: false,
+      pfUan: '',
+      esiIp: '',
+      status: 'Pending',
+      paymentDate: today,
+      staffStatus: staffRecord.status,
+      staffUsername: staffRecord.username,
+      source: 'mobile'
+    });
+  }
+  data.employees = employees;
+  await saveOwnerParsedData(ownerUsername, data);
+}
+
+async function removeEmployeeFromOwnerData(ownerUsername, staffRecord) {
+  const data = await getOwnerParsedData(ownerUsername);
+  if (!data || !Array.isArray(data.employees)) return;
+  const next = data.employees.filter(e => !matchesStaffAndEmployee(staffRecord, e));
+  if (next.length !== data.employees.length) {
+    data.employees = next;
+    await saveOwnerParsedData(ownerUsername, data);
+  }
+}
+
+async function reconcileEmployeesAndStaff(ownerUsername, incomingEmployees = null, previousEmployees = null) {
+  const cleanOwner = String(ownerUsername || '').trim().toLowerCase();
+  let staffList = await listOwnerStaffRaw(cleanOwner);
+  let employees = Array.isArray(incomingEmployees)
+    ? incomingEmployees.map(e => ({ ...e }))
+    : null;
+  let employeesChanged = false;
+
+  // 1) If web saved an explicit employees list, delete staff rows linked to removed employees
+  if (Array.isArray(incomingEmployees) && Array.isArray(previousEmployees)) {
+    const removed = previousEmployees.filter(
+      prev => prev && !incomingEmployees.some(curr =>
+        (curr.staffId && prev.staffId && String(curr.staffId) === String(prev.staffId)) ||
+        String(curr.id) === String(prev.id)
+      )
+    );
+    for (const rem of removed) {
+      const linked = staffList.find(s => matchesStaffAndEmployee(s, rem));
+      if (linked) {
+        if (db) {
+          await db.query('DELETE FROM staff_accounts WHERE id=$1', [linked.id]).catch(() => {});
+        } else {
+          memStaff = memStaff.filter(s => String(s.id) !== String(linked.id));
+        }
+        staffList = staffList.filter(s => String(s.id) !== String(linked.id));
+      }
+    }
+  }
+
+  // 2) Ensure every employee has a linked staff account (starts pending approval)
+  if (Array.isArray(employees)) {
+    for (let i = 0; i < employees.length; i++) {
+      const emp = employees[i];
+      if (!emp || (!emp.name && !emp.employeeId)) continue;
+      let match = staffList.find(s => matchesStaffAndEmployee(s, emp));
+      if (!match) {
+        const fullName = String(emp.name || emp.employeeId || 'Employee').trim();
+        const employeeId = String(emp.employeeId || '').trim();
+        const role = mapToStaffRole(emp.role);
+        const username = await uniqueStaffUsername(fullName, employeeId);
+        const password = generateTempStaffPassword(8);
+        const permissions = defaultPermissionsForRole(role);
+        const now = new Date().toISOString();
+        if (db) {
+          try {
+            const ins = await db.query(
+              'INSERT INTO staff_accounts (owner_username, full_name, employee_id, username, password, role, status, permissions, approved_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *',
+              [cleanOwner, fullName, employeeId, username, password, role, 'pending', JSON.stringify(permissions), null]
+            );
+            match = normalizeStaffRow(ins.rows[0]);
+            staffList.unshift(match);
+          } catch {}
+        } else {
+          match = { id: nextId++, ownerUsername: cleanOwner, fullName, employeeId, username, password, role, status: 'pending', permissions, createdAt: now, approvedAt: null };
+          memStaff.push(match);
+          staffList.unshift(match);
+        }
+      }
+      if (match) {
+        if (String(emp.staffId || '') !== String(match.id) || emp.staffStatus !== match.status || emp.staffUsername !== match.username) {
+          employees[i] = { ...emp, staffId: String(match.id), staffStatus: match.status, staffUsername: match.username };
+          employeesChanged = true;
+        }
+      }
+    }
+
+    // 3) On read reconciliation (previousEmployees === null), also add any staff missing from employees
+    if (previousEmployees === null) {
+      const today = new Date().toISOString().split('T')[0];
+      for (const s of staffList) {
+        if (!employees.some(e => matchesStaffAndEmployee(s, e))) {
+          employees.unshift({
+            id: Date.now() + crypto.randomInt(0, 9999),
+            staffId: String(s.id),
+            employeeId: s.employeeId || '',
+            name: s.fullName || s.username,
+            role: s.role || 'Staff',
+            department: '',
+            joiningDate: today,
+            basic: 0,
+            hra: 0,
+            deductions: 0,
+            netSalary: 0,
+            pfEsi: false,
+            pfUan: '',
+            esiIp: '',
+            status: 'Pending',
+            paymentDate: today,
+            staffStatus: s.status,
+            staffUsername: s.username,
+            source: 'mobile'
+          });
+          employeesChanged = true;
+        }
+      }
+    }
+  }
+
+  return { staff: staffList, employees, employeesChanged };
+}
+
+async function staffCredentialsExist(username) {
+  const uname = String(username).toLowerCase();
+  if (db) {
+    const u = await db.query('SELECT id FROM users WHERE LOWER(username)=LOWER($1)', [uname]);
+    if (u.rows.length > 0) return true;
+    const s = await db.query('SELECT id FROM staff_accounts WHERE LOWER(username)=LOWER($1)', [uname]);
+    return s.rows.length > 0;
+  }
+  return memUsers.some(u => u.username === uname) || memStaff.some(s => s.username === uname);
+}
+
+// GET /api/staff?owner=username — list all staff accounts of a business owner (auto-synced with Payroll employees)
+app.get(['/api/staff', '/api/api/staff'], async (req, res) => {
+  const owner = String(req.query.owner || req.query.ownerUsername || '').trim().toLowerCase();
+  if (!owner) return res.status(400).json({ success: false, message: 'owner query parameter is required' });
+  try {
+    const ownerData = await getOwnerParsedData(owner);
+    const currentEmployees = ownerData && Array.isArray(ownerData.employees) ? ownerData.employees : [];
+    const synced = await reconcileEmployeesAndStaff(owner, currentEmployees, null);
+    if (ownerData && synced.employeesChanged) {
+      ownerData.employees = synced.employees;
+      await saveOwnerParsedData(owner, ownerData).catch(() => {});
+    }
+    return res.json({ success: true, staff: synced.staff });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
+  }
+});
+
+// POST /api/staff — owner adds an employee account with a web role (starts pending approval)
+app.post(['/api/staff', '/api/api/staff'], async (req, res) => {
+  const body = req.body || {};
+  const owner = String(body.ownerUsername || body.owner || '').trim().toLowerCase();
+  const fullName = String(body.fullName || body.name || '').trim();
+  const employeeId = String(body.employeeId || '').trim();
+  const password = String(body.password || '').trim();
+  const roleInput = String(body.role || 'Accounting').trim();
+  const role = STAFF_ROLES.find(r => r.toLowerCase() === roleInput.toLowerCase()) || 'Accounting';
+  const status = STAFF_STATUSES.includes(String(body.status || '').toLowerCase()) ? String(body.status).toLowerCase() : 'pending';
+  const permissions = normalizePermissions(body.permissions, role);
+  if (!owner || !fullName) return res.status(400).json({ success: false, message: 'ownerUsername and fullName are required' });
+  if (!password) return res.status(400).json({ success: false, message: 'A login password is required' });
+
+  try {
+    let username = String(body.username || '').trim().toLowerCase().replace(/\s+/g, '');
+    if (!username) {
+      const base = (fullName || employeeId || 'staff').toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '').slice(0, 40) || 'staff';
+      username = base;
+      let suffix = 1;
+      while (await staffCredentialsExist(username)) {
+        suffix += 1;
+        username = `${base}${suffix}`;
+      }
+    } else if (await staffCredentialsExist(username)) {
+      return res.status(409).json({ success: false, message: `Login ID "${username}" is already in use` });
+    }
+
+    const now = new Date().toISOString();
+    let createdStaff = null;
+    if (db) {
+      const inserted = await db.query(
+        'INSERT INTO staff_accounts (owner_username, full_name, employee_id, username, password, role, status, permissions, approved_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *',
+        [owner, fullName, employeeId, username, password, role, status, JSON.stringify(permissions), status === 'approved' ? now : null]
+      );
+      createdStaff = normalizeStaffRow(inserted.rows[0]);
+    } else {
+      const record = { id: nextId++, ownerUsername: owner, fullName, employeeId, username, password, role, status, permissions, createdAt: now, approvedAt: status === 'approved' ? now : null };
+      memStaff.push(record);
+      createdStaff = normalizeStaffRow(record);
+    }
+    await upsertEmployeeInOwnerData(owner, createdStaff).catch(() => {});
+    return res.status(201).json({ success: true, staff: createdStaff });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
+  }
+});
+
+// POST /api/staff/:id/permissions — update allowed web tabs (and optionally role) for a staff account
+app.post(['/api/staff/:id/permissions', '/api/api/staff/:id/permissions'], async (req, res) => {
+  const id = req.params.id;
+  const body = req.body || {};
+  const requestedRole = body.role ? STAFF_ROLES.find(r => r.toLowerCase() === String(body.role).trim().toLowerCase()) : null;
+  if (!Array.isArray(body.permissions) && !requestedRole) {
+    return res.status(400).json({ success: false, message: 'Provide permissions array or role to update' });
+  }
+  try {
+    if (db) {
+      const existing = await db.query('SELECT * FROM staff_accounts WHERE id=$1', [id]);
+      if (existing.rows.length === 0) return res.status(404).json({ success: false, message: 'Staff account not found' });
+      const nextRole = requestedRole || existing.rows[0].role;
+      const nextPermissions = Array.isArray(body.permissions)
+        ? normalizePermissions(body.permissions, nextRole)
+        : defaultPermissionsForRole(nextRole);
+      const updated = await db.query(
+        'UPDATE staff_accounts SET role=$1, permissions=$2, updated_at=NOW() WHERE id=$3 RETURNING *',
+        [nextRole, JSON.stringify(nextPermissions), id]
+      );
+      return res.json({ success: true, staff: normalizeStaffRow(updated.rows[0]) });
+    }
+    const record = memStaff.find(s => String(s.id) === String(id));
+    if (!record) return res.status(404).json({ success: false, message: 'Staff account not found' });
+    if (requestedRole) record.role = requestedRole;
+    record.permissions = Array.isArray(body.permissions)
+      ? normalizePermissions(body.permissions, record.role)
+      : defaultPermissionsForRole(record.role);
+    return res.json({ success: true, staff: normalizeStaffRow(record) });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
+  }
+});
+
+// GET /api/staff/me?username=...&owner=... — fetch live status/role/permissions for a logged-in staff member
+app.get(['/api/staff/me', '/api/api/staff/me'], async (req, res) => {
+  const uname = String(req.query.username || '').trim().toLowerCase();
+  const owner = String(req.query.owner || '').trim().toLowerCase();
+  if (!uname || !owner) return res.status(400).json({ success: false, message: 'username and owner are required' });
+  try {
+    if (db) {
+      const result = await db.query(
+        'SELECT id, owner_username, full_name, employee_id, username, role, status, permissions FROM staff_accounts WHERE LOWER(username)=LOWER($1) AND LOWER(owner_username)=LOWER($2) LIMIT 1',
+        [uname, owner]
+      );
+      if (result.rows.length === 0) return res.status(404).json({ success: false, message: 'Staff account not found' });
+      const s = result.rows[0];
+      return res.json({
+        success: true,
+        staff: {
+          id: s.id,
+          ownerUsername: s.owner_username,
+          fullName: s.full_name,
+          employeeId: s.employee_id,
+          username: s.username,
+          role: s.role,
+          status: s.status,
+          permissions: normalizePermissions(s.permissions, s.role)
+        }
+      });
+    }
+    const s = memStaff.find(m => m.username === uname && m.ownerUsername === owner);
+    if (!s) return res.status(404).json({ success: false, message: 'Staff account not found' });
+    return res.json({
+      success: true,
+      staff: {
+        id: s.id,
+        ownerUsername: s.ownerUsername,
+        fullName: s.fullName,
+        employeeId: s.employeeId,
+        username: s.username,
+        role: s.role,
+        status: s.status,
+        permissions: normalizePermissions(s.permissions, s.role)
+      }
+    });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
+  }
+});
+
+// POST /api/staff/:id/status — approve, deny, revoke or reset a staff account
+app.post(['/api/staff/:id/status', '/api/api/staff/:id/status'], async (req, res) => {
+  const id = req.params.id;
+  const status = String(req.body?.status || '').trim().toLowerCase();
+  if (!STAFF_STATUSES.includes(status)) return res.status(400).json({ success: false, message: `status must be one of: ${STAFF_STATUSES.join(', ')}` });
+  try {
+    if (db) {
+      const updated = await db.query(
+        'UPDATE staff_accounts SET status=$1, approved_at=$2, updated_at=NOW() WHERE id=$3 RETURNING *',
+        [status, status === 'approved' ? new Date().toISOString() : null, id]
+      );
+      if (updated.rows.length === 0) return res.status(404).json({ success: false, message: 'Staff account not found' });
+      return res.json({ success: true, staff: normalizeStaffRow(updated.rows[0]) });
+    }
+    const record = memStaff.find(s => String(s.id) === String(id));
+    if (!record) return res.status(404).json({ success: false, message: 'Staff account not found' });
+    record.status = status;
+    record.approvedAt = status === 'approved' ? new Date().toISOString() : null;
+    return res.json({ success: true, staff: normalizeStaffRow(record) });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
+  }
+});
+
+// DELETE /api/staff/:id — remove a staff account (and linked Payroll employee)
+app.delete(['/api/staff/:id', '/api/api/staff/:id'], async (req, res) => {
+  const id = req.params.id;
+  try {
+    let removedStaff = null;
+    if (db) {
+      const deleted = await db.query('DELETE FROM staff_accounts WHERE id=$1 RETURNING *', [id]);
+      if (deleted.rows.length === 0) return res.status(404).json({ success: false, message: 'Staff account not found' });
+      removedStaff = normalizeStaffRow(deleted.rows[0]);
+    } else {
+      removedStaff = memStaff.find(s => String(s.id) === String(id)) || null;
+      if (!removedStaff) return res.status(404).json({ success: false, message: 'Staff account not found' });
+      memStaff = memStaff.filter(s => String(s.id) !== String(id));
+    }
+    if (removedStaff && removedStaff.ownerUsername) {
+      await removeEmployeeFromOwnerData(removedStaff.ownerUsername, removedStaff).catch(() => {});
+    }
+    return res.json({ success: true });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+// MOBILE APP OTA UPDATE ENDPOINTS
+// Put the newest triotax-owner.apk and version.json inside triotax-backend/mobile.
+// ─────────────────────────────────────────────────────────────
+const mobileDir = path.join(__dirname, 'mobile');
+app.use('/api/app/files', express.static(mobileDir));
+
+app.get(['/api/app/version', '/api/api/app/version'], (req, res) => {
+  let info = { version: '1.0.0', notes: '', mandatory: false, apkFile: 'triotax-owner.apk', publishedAt: null };
+  try {
+    const versionFile = path.join(mobileDir, 'version.json');
+    if (fs.existsSync(versionFile)) {
+      info = { ...info, ...JSON.parse(fs.readFileSync(versionFile, 'utf8')) };
+    }
+  } catch (e) {
+    console.warn('Could not read mobile version.json:', e.message);
+  }
+  let downloadUrl = null;
+  let apkSize = 0;
+  if (info.apkFile) {
+    const apkPath = path.join(mobileDir, info.apkFile);
+    if (fs.existsSync(apkPath)) {
+      apkSize = fs.statSync(apkPath).size;
+      const proto = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+      const host = req.get('x-forwarded-host') || req.get('host');
+      downloadUrl = `${proto}://${host}/api/app/files/${encodeURIComponent(info.apkFile)}`;
+    }
+  }
+  return res.json({
+    success: true,
+    version: info.version,
+    notes: info.notes || '',
+    mandatory: !!info.mandatory,
+    apkFile: info.apkFile || null,
+    apkSize,
+    downloadUrl,
+    publishedAt: info.publishedAt || null
+  });
 });
 
 // ─────────────────────────────────────────────────────────────
