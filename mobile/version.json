@@ -1,7 +1,7 @@
 {
-  "version": "1.0.0",
-  "notes": "First TrioTax Owner release",
+  "version": "1.0.2",
+  "notes": "Redesigned Triotax.in corporate splash screen using llll.png with seamless navy gradient, waves, skyline silhouette, diffused glow, and smooth loading animation.",
   "mandatory": false,
   "apkFile": "triotax-owner.apk",
-  "publishedAt": "2026-12-25T00:00:00.000Z"
+  "publishedAt": "2026-12-26T07:02:00.000Z"
 }

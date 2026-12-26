@@ -1248,6 +1248,76 @@ app.get(['/api/staff/me', '/api/api/staff/me'], async (req, res) => {
   }
 });
 
+// POST /api/staff/:id/credentials — set or update a staff member's web login ID and/or password
+app.post(['/api/staff/:id/credentials', '/api/api/staff/:id/credentials'], async (req, res) => {
+  const id = req.params.id;
+  const body = req.body || {};
+  const hasUsername = body.username !== undefined && body.username !== null;
+  const hasPassword = body.password !== undefined && body.password !== null;
+  const nextUsername = hasUsername ? String(body.username).trim().toLowerCase().replace(/\s+/g, '') : null;
+  const nextPassword = hasPassword ? String(body.password).trim() : null;
+
+  if (!hasUsername && !hasPassword) {
+    return res.status(400).json({ success: false, message: 'Provide username and/or password to update' });
+  }
+  if (hasUsername && !nextUsername) {
+    return res.status(400).json({ success: false, message: 'Web login ID cannot be empty' });
+  }
+  if (hasPassword && nextPassword.length < 4) {
+    return res.status(400).json({ success: false, message: 'Password must have at least 4 characters' });
+  }
+
+  try {
+    if (db) {
+      const existing = await db.query('SELECT * FROM staff_accounts WHERE id=$1', [id]);
+      if (existing.rows.length === 0) return res.status(404).json({ success: false, message: 'Staff account not found' });
+      const curr = existing.rows[0];
+      const finalUsername = hasUsername ? nextUsername : curr.username;
+      const finalPassword = hasPassword ? nextPassword : curr.password;
+
+      if (hasUsername && finalUsername.toLowerCase() !== String(curr.username || '').toLowerCase()) {
+        const ownerClash = await db.query('SELECT id FROM users WHERE LOWER(username)=LOWER($1)', [finalUsername]);
+        if (ownerClash.rows.length > 0) {
+          return res.status(409).json({ success: false, message: `Login ID "${finalUsername}" is already in use` });
+        }
+        const staffClash = await db.query('SELECT id FROM staff_accounts WHERE LOWER(username)=LOWER($1) AND id<>$2', [finalUsername, id]);
+        if (staffClash.rows.length > 0) {
+          return res.status(409).json({ success: false, message: `Login ID "${finalUsername}" is already in use` });
+        }
+      }
+
+      const updated = await db.query(
+        'UPDATE staff_accounts SET username=$1, password=$2, updated_at=NOW() WHERE id=$3 RETURNING *',
+        [finalUsername, finalPassword, id]
+      );
+      const staff = normalizeStaffRow(updated.rows[0]);
+      await upsertEmployeeInOwnerData(staff.ownerUsername, staff).catch(() => {});
+      return res.json({ success: true, staff });
+    }
+
+    const record = memStaff.find(s => String(s.id) === String(id));
+    if (!record) return res.status(404).json({ success: false, message: 'Staff account not found' });
+    const finalUsername = hasUsername ? nextUsername : record.username;
+    const finalPassword = hasPassword ? nextPassword : record.password;
+
+    if (hasUsername && finalUsername.toLowerCase() !== String(record.username || '').toLowerCase()) {
+      const ownerClash = memUsers.some(u => u.username.toLowerCase() === finalUsername);
+      const staffClash = memStaff.some(s => String(s.id) !== String(id) && s.username.toLowerCase() === finalUsername);
+      if (ownerClash || staffClash) {
+        return res.status(409).json({ success: false, message: `Login ID "${finalUsername}" is already in use` });
+      }
+    }
+
+    record.username = finalUsername;
+    record.password = finalPassword;
+    const staff = normalizeStaffRow(record);
+    await upsertEmployeeInOwnerData(staff.ownerUsername, staff).catch(() => {});
+    return res.json({ success: true, staff });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'Database error: ' + e.message });
+  }
+});
+
 // POST /api/staff/:id/status — approve, deny, revoke or reset a staff account
 app.post(['/api/staff/:id/status', '/api/api/staff/:id/status'], async (req, res) => {
   const id = req.params.id;
