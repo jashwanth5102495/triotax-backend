@@ -487,6 +487,188 @@ app.delete(['/api/users/:username', '/users/:username', '/api/api/users/:usernam
 // DATA BACKUP & RESTORE ENDPOINTS
 // ─────────────────────────────────────────────────────────────
 
+// GET /api/admin/sales-gst — Aggregated outward sales GST across all business users (Credit Notes subtracted)
+app.get(['/api/admin/sales-gst', '/admin/sales-gst', '/api/api/admin/sales-gst'], async (_req, res) => {
+  const round2 = (n) => {
+    const safe = Number(n);
+    return Number.isFinite(safe) ? Number(safe.toFixed(2)) : 0;
+  };
+  const computeGstSplit = (taxableAmount, gstRate, isInterState) => {
+    const taxable = round2(Math.max(0, Number(taxableAmount) || 0));
+    const rate = Math.max(0, Number(gstRate) || 0);
+    const gstAmount = round2((taxable * rate) / 100);
+    let cgst = 0;
+    let sgst = 0;
+    let igst = 0;
+    if (rate > 0) {
+      if (isInterState) {
+        igst = gstAmount;
+      } else {
+        cgst = round2(gstAmount / 2);
+        sgst = round2(gstAmount - cgst); // prevents 1-paisa mismatch
+      }
+    }
+    const tax = round2(cgst + sgst + igst);
+    return { taxable, rate, cgst, sgst, igst, tax, total: round2(taxable + tax) };
+  };
+
+  try {
+    let usersList = [];
+    if (db) {
+      const r = await db.query('SELECT username, company_name, data FROM users ORDER BY username ASC');
+      usersList = r.rows || [];
+    } else {
+      usersList = memUsers || [];
+    }
+
+    const rows = [];
+    let totalTaxable = 0;
+    let totalCGST = 0;
+    let totalSGST = 0;
+    let totalIGST = 0;
+    let totalTax = 0;
+    let totalSales = 0;
+    let invoiceCount = 0;
+    let returnCount = 0;
+
+    for (const u of usersList) {
+      let data = {};
+      try {
+        data = typeof u.data === 'string' ? JSON.parse(u.data || '{}') : (u.data || {});
+      } catch {
+        data = {};
+      }
+      const profile = data.companyProfile || {};
+      const companyName = String(profile.companyName || u.company_name || u.username);
+      const sellerGstin = String(profile.gstin || profile.gstNumber || '');
+      const sellerState = String(profile.state || '');
+      const invoices = Array.isArray(data.billingHistory) ? data.billingHistory : [];
+      const notes = Array.isArray(data.creditDebitNotes) ? data.creditDebitNotes : [];
+
+      for (let i = 0; i < invoices.length; i++) {
+        const inv = invoices[i] || {};
+        const items = Array.isArray(inv.items) ? inv.items : [];
+        const isInter = typeof inv.isInterState === 'boolean'
+          ? inv.isInterState
+          : /inter/i.test(String(inv.supplyType || ''))
+            ? true
+            : /intra/i.test(String(inv.supplyType || ''))
+              ? false
+              : Number(inv.igstTotal || 0) > 0;
+        const subtotal = Number(inv.subtotal) || 0;
+        const discount = Number(inv.totalDiscount || inv.discount || 0);
+        const taxableVal = round2(
+          Number.isFinite(inv.taxableTotal) ? Number(inv.taxableTotal) : Math.max(0, subtotal - discount)
+        );
+        const rate = Number.isFinite(inv.gstRate) && Number(inv.gstRate) >= 0
+          ? Number(inv.gstRate)
+          : items.length > 0 && Number(items[0].gstRate) > 0
+            ? Number(items[0].gstRate)
+            : taxableVal > 0 && Number(inv.taxTotal) > 0
+              ? round2((Number(inv.taxTotal) / taxableVal) * 100)
+              : 0;
+        const split = computeGstSplit(taxableVal, rate, isInter);
+        const grandTotal = round2(Number(inv.amount) > 0 ? Number(inv.amount) : split.total);
+
+        totalTaxable = round2(totalTaxable + split.taxable);
+        totalCGST = round2(totalCGST + split.cgst);
+        totalSGST = round2(totalSGST + split.sgst);
+        totalIGST = round2(totalIGST + split.igst);
+        totalTax = round2(totalTax + split.tax);
+        totalSales = round2(totalSales + grandTotal);
+        invoiceCount += 1;
+
+        rows.push({
+          key: `inv-${u.username}-${inv.id || i}`,
+          username: u.username,
+          companyName,
+          sellerGstin,
+          sellerState,
+          date: String(inv.invoiceDate || inv.date || ''),
+          refNumber: String(inv.invoiceNumber || `INV-${i + 1}`),
+          docType: 'Invoice',
+          isReturn: false,
+          customerName: String(inv.customer || 'Customer'),
+          customerGstin: String(inv.clientGstin || 'URP'),
+          placeOfSupply: String(inv.placeOfSupply || (isInter ? 'Other State' : sellerState || '-')),
+          isInterState: isInter,
+          supplyType: isInter ? 'INTER_STATE' : 'INTRA_STATE',
+          supplyLabel: isInter ? 'Different State' : 'Same State',
+          taxableValue: split.taxable,
+          gstRate: split.rate,
+          cgst: split.cgst,
+          sgst: split.sgst,
+          igst: split.igst,
+          totalTax: split.tax,
+          grandTotal,
+          status: String(inv.status || 'Unpaid'),
+          items,
+        });
+      }
+
+      for (let i = 0; i < notes.length; i++) {
+        const note = notes[i] || {};
+        const isCredit = String(note.type || '').toLowerCase().includes('credit');
+        const matched = invoices.find((x) => x.invoiceNumber === note.originalInvoiceNumber);
+        const isInter = typeof note.isInterState === 'boolean'
+          ? note.isInterState
+          : typeof matched?.isInterState === 'boolean'
+            ? matched.isInterState
+            : /inter/i.test(String(matched?.supplyType || ''));
+        const base = round2(Math.max(0, Number(note.taxableValue ?? note.amount ?? 0)));
+        const rate = Number.isFinite(note.gstRate) && Number(note.gstRate) >= 0 ? Number(note.gstRate) : 18;
+        const split = computeGstSplit(base, rate, isInter);
+        const sign = isCredit ? -1 : 1;
+        const grand = round2(Number(note.grandTotal) > 0 ? Number(note.grandTotal) : split.total);
+
+        totalTaxable = round2(totalTaxable + sign * split.taxable);
+        totalCGST = round2(totalCGST + sign * split.cgst);
+        totalSGST = round2(totalSGST + sign * split.sgst);
+        totalIGST = round2(totalIGST + sign * split.igst);
+        totalTax = round2(totalTax + sign * split.tax);
+        totalSales = round2(totalSales + sign * grand);
+        if (isCredit) returnCount += 1;
+
+        rows.push({
+          key: `note-${u.username}-${note.id || i}`,
+          username: u.username,
+          companyName,
+          sellerGstin,
+          sellerState,
+          date: String(note.date || ''),
+          refNumber: String(note.noteNumber || `NOTE-${i + 1}`),
+          docType: isCredit ? 'Credit Note' : 'Debit Note',
+          isReturn: isCredit,
+          customerName: String(note.clientName || matched?.customer || 'Customer'),
+          customerGstin: String(note.customerGstin || matched?.clientGstin || 'URP'),
+          placeOfSupply: String(note.placeOfSupply || matched?.placeOfSupply || (isInter ? 'Other State' : sellerState || '-')),
+          isInterState: isInter,
+          supplyType: isInter ? 'INTER_STATE' : 'INTRA_STATE',
+          supplyLabel: isInter ? 'Different State' : 'Same State',
+          taxableValue: round2(sign * split.taxable),
+          gstRate: split.rate,
+          cgst: round2(sign * split.cgst),
+          sgst: round2(sign * split.sgst),
+          igst: round2(sign * split.igst),
+          totalTax: round2(sign * split.tax),
+          grandTotal: round2(sign * grand),
+          status: String(note.status || 'Issued'),
+        });
+      }
+    }
+
+    rows.sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
+
+    return res.json({
+      success: true,
+      summary: { totalTaxable, totalCGST, totalSGST, totalIGST, totalTax, totalSales, invoiceCount, returnCount },
+      rows,
+    });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'Sales GST aggregation error: ' + e.message });
+  }
+});
+
 // GET /api/users/:username/data
 app.get(['/api/users/:username/data', '/users/:username/data', '/api/api/users/:username/data', '/api/backup/:username', '/backup/:username'], async (req, res) => {
   const { username } = req.params;
